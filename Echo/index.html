@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Echoes of Sacrifice</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body{margin:0;background:#0b1020}
+    canvas{display:block;margin:0 auto;image-rendering:pixelated}
+    #loader{position:fixed;inset:0;display:grid;place-items:center;
+      background:radial-gradient(ellipse at center, rgba(255,255,255,.06), rgba(0,0,0,.9) 70%);
+      z-index:9999;font-family:system-ui, Arial, sans-serif}
+    .card{width:min(520px,90vw);background:rgba(10,12,20,.85);border:1px solid rgba(255,255,255,.1);
+      box-shadow:0 12px 40px rgba(0,0,0,.6);border-radius:14px;padding:22px 22px 18px;color:#e8ecf5}
+    .echo{position:relative;font-size:38px;letter-spacing:4px;font-weight:800;text-align:center;margin:2px 0 14px}
+    .echo::before{content:"ECHO";position:absolute;inset:0;transform:translate(2px,2px);color:#000}
+    .echo span{position:relative;color:#fff}
+    .sub{text-align:center;opacity:.85;margin-bottom:14px;font-size:14px}
+    .bar{height:12px;background:rgba(255,255,255,.1);border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,.12)}
+    .fill{height:100%;width:0%;background:linear-gradient(90deg,#8fd3ff,#6af5c6);transition:width .15s ease}
+    .hint{margin-top:12px;font-size:13px;opacity:.85;text-align:center}
+    .kbd{display:inline-block;padding:0 8px;border-radius:6px;border:1px solid #3a4a66;background:#0e1527;color:#cfe6ff;font-weight:700;letter-spacing:.5px}
+  </style>
+</head>
+<body>
+
+<!-- Loading overlay -->
+<div id="loader">
+  <div class="card">
+    <div class="echo"><span>ECHO</span></div>
+    <div class="sub">Loading game assets…</div>
+    <div class="bar"><div id="fill" class="fill"></div></div>
+    <div class="hint">
+      Controls: <span class="kbd">SPACE</span> / tap = Jump &nbsp;|&nbsp;
+      <span class="kbd">C</span> / top-right tap = Clone (shield)
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import kaplay from "https://unpkg.com/kaplay/dist/kaplay.mjs";
+
+/* ---------------- ENGINE ---------------- */
+const k = kaplay({ width:480, height:270, scale:2, letterbox:true, background:[12,16,28] });
+k.setGravity(1200);
+
+/* ---------------- PRELOAD ---------------- */
+const toLoad = [
+  ["jump","assets/jump.ogg"],
+  ["clone","assets/clone.ogg"],
+  ["hit","assets/hit.ogg"],
+  ["gameover","assets/gameover.ogg"],
+];
+const fill = document.getElementById("fill");
+let done=0;
+await Promise.all(toLoad.map(async([key,path])=>{ await k.loadSound(key,path); done++; fill.style.width=`${Math.round(done/toLoad.length*100)}%`; }));
+
+// Player sprites
+await k.loadSprite("samurai_idle","assets/idle_sheet.png",{sliceX:6,anims:{idle:{from:0,to:5,loop:true,speed:10}}});
+await k.loadSprite("samurai_run","assets/run_sheet.png",{sliceX:8,anims:{run:{from:0,to:7,loop:true,speed:14}}});
+await k.loadSprite("samurai_jump","assets/jump_sheet.png",{sliceX:12,anims:{jump:{from:0,to:11,loop:true,speed:14}}});
+
+// Hide loader
+document.getElementById("loader").remove();
+
+/* ---------------- CONSTANTS ---------------- */
+const GROUND_H=40, JUMP_V=480;
+const SPEED0=185, SPEED_MAX=520, SCORE_PER_SEC=10;
+const GAP_MIN0=360, GAP_MAX0=600;
+const CLONE_COOLDOWN=1.25, CLONE_LIFE=2.0, CLONE_PENALTY=.10, CLONE_SOFT_CAP=6;
+const HS_KEY="cmsm_echo_v2";
+
+/* ---------------- HELPERS ---------------- */
+function addEchoBadge(){
+  k.add([k.text("ECHO",{size:16}),k.pos(16,11),k.color(0,0,0),k.z(99)]);
+  k.add([k.text("ECHO",{size:16}),k.pos(15,10),k.color(255,255,255),k.z(100)]);
+}
+function niceColor(){ return k.rgb((Math.random()*135+110)|0,(Math.random()*135+110)|0,(Math.random()*135+110)|0); }
+function flash(rgb=[255,255,255], a=.35, t=.12){
+  const f=k.add([k.rect(k.width(),k.height()),k.pos(0,0),k.color(...rgb),k.opacity(a),k.z(200),{t,a}]);
+  f.onUpdate(()=>{ f.t-=k.dt(); f.opacity=Math.max(0,f.t/t)*f.a; if(f.t<=0) f.destroy(); });
+}
+function addGround(){
+  k.add([k.rect(k.width(),6),k.pos(0,k.height()-GROUND_H),k.color(90,190,255),k.z(1)]);
+  k.add([k.rect(k.width(),GROUND_H),k.pos(0,k.height()-GROUND_H),k.color(20,30,55),k.area(),k.body({isStatic:true}),k.z(0),"ground"]);
+}
+// little jump dust
+function puff(pos){
+  for(let i=0;i<7;i++){
+    const p=k.add([k.pos(pos.x+Math.random()*8-4,pos.y),k.rect(2,2),k.color(220,240,255),k.opacity(0.9),k.z(5),{v:k.vec2((Math.random()-0.5)*80,-Math.random()*120-40),t:.35}]);
+    p.onUpdate(()=>{ p.t-=k.dt(); p.move(p.v.x*k.dt(), p.v.y*k.dt()); p.opacity=Math.max(0,p.t/.35); if(p.t<=0) p.destroy(); });
+  }
+}
+
+/* ---------------- MENU ---------------- */
+let hiScore=parseInt(localStorage.getItem(HS_KEY)||"0",10);
+k.scene("menu",()=>{
+  addGround();
+  addEchoBadge();
+
+  k.add([k.text("ECHOES OF SACRIFICE",{size:28}), k.pos(k.width()/2,76), k.anchor("center")]);
+  k.add([k.text("Space/Tap: Jump",{size:12}), k.pos(k.width()/2,110), k.anchor("center"), k.color(200,220,255)]);
+  k.add([k.text("C or top-right tap: Clone (shield, 1.25s cooldown)",{size:12}), k.pos(k.width()/2,128), k.anchor("center"), k.color(200,220,255)]);
+  k.add([k.text("Clones reduce final score: −10% each (×2 after 6)",{size:12}), k.pos(k.width()/2,146), k.anchor("center"), k.color(255,160,180)]);
+  if(hiScore>0) k.add([k.text("High Score: "+hiScore,{size:14}), k.pos(k.width()/2,166), k.anchor("center")]);
+  k.add([k.text("Press SPACE or tap to start",{size:14}), k.pos(k.width()/2,196), k.anchor("center"), k.color(230,240,255)]);
+  const start=()=>{ k.play("jump"); k.go("game"); };
+  k.onKeyPress(start); k.onMousePress(start);
+});
+
+/* expose for touch patch */
+let jump, spawnClone;
+
+/* ---------------- GAME ---------------- */
+k.scene("game", ()=>{
+  addGround();
+  addEchoBadge();
+
+  const player = k.add([
+    k.rect(14,14), k.color(120,255,160), k.outline(3,k.rgb(40,40,55)),
+    k.area(), k.body(), k.anchor("botleft"),
+    k.pos(80, k.height()-GROUND_H), k.z(3), "player",
+  ]);
+
+  // sprite follows body
+  player.hidden = true;
+  const samurai = k.add([k.sprite("samurai_run"), k.pos(player.pos), k.anchor("botleft"), k.scale(0.6), k.z(4), {state:"run"}]);
+  samurai.play("run");
+
+  // state
+  let running=true, score=0, speed=SPEED0, spawnTimer=.6, danger=0, lastCloneAt=-999, lastGrounded=0, spawnGrace=1.0, clonesUsed=0;
+
+  // HUD
+  const hudScore=k.add([k.text("Score: 0",{size:18}), k.pos(12,28), k.z(50)]);
+  const hudClones=k.add([k.text("Clones: 0",{size:12}), k.pos(12,48), k.color(255,160,180), k.z(50)]);
+  const hudCd=k.add([k.text("",{size:10}), k.pos(12,64), k.color(180,200,220), k.z(50)]);
+  const setScore=()=>{ hudScore.text="Score: "+Math.floor(score); };
+
+  // obstacles
+  function passCheck(o){ if(!o.passed && (o.pos.x+o.w)<player.pos.x){ o.passed=true; player.color=o.col; } }
+  function niceCol(){ return niceColor(); }
+  function spawnGroundBlock(v){
+    const h=k.choose([24,32,40]), w=k.choose([20,26,32]), col=niceCol();
+    const o=k.add([k.rect(w,h),k.color(col),k.outline(3,k.rgb(40,40,55)),k.area(),k.pos(k.width()+20,k.height()-GROUND_H-h),k.z(2),
+      {v,halt:false,w,passed:false,col}, "obstacle","grounder"]);
+    o.onUpdate(()=>{ if(!running)return; if(!o.halt)o.move(-o.v,0); passCheck(o); if(o.pos.x<-60)o.destroy(); });
+    return o;
+  }
+  function spawnCeilingBlock(v){
+    const h=k.choose([16,22]), w=k.choose([56,72,96]), y=k.height()-GROUND_H-92, col=niceCol();
+    const o=k.add([k.rect(w,h),k.color(col),k.outline(3,k.rgb(40,40,55)),k.area(),k.pos(k.width()+40,y),k.z(2),
+      {v,halt:false,w,passed:false,col}, "obstacle","ceiling"]);
+    o.onUpdate(()=>{ if(!running)return; if(!o.halt)o.move(-o.v,0); passCheck(o); if(o.pos.x<-120)o.destroy(); });
+    return o;
+  }
+  function spawnMovingBlock(v){
+    const baseH=k.choose([18,24]), w=k.choose([16,22]), y0=k.height()-GROUND_H-k.choose([34,46]), amp=k.choose([10,16,22]), col=niceCol();
+    const o=k.add([k.rect(w,baseH),k.color(col),k.outline(3,k.rgb(40,40,55)),k.area(),k.pos(k.width()+20,y0),k.z(2),
+      {v,t:0,halt:false,y0,amp,w,passed:false,col}, "obstacle","mover"]);
+    o.onUpdate(()=>{ if(!running)return; if(!o.halt){ o.move(-o.v,0); o.t+=k.dt(); o.pos.y=o.y0+Math.sin(o.t*4)*o.amp; } passCheck(o); if(o.pos.x<-60)o.destroy(); });
+    return o;
+  }
+  function spawnFallingBlock(v){
+    const w=k.choose([14,18,22]), h=k.choose([14,18,22]), vx=v*0.6, vy=k.choose([150,200,240]), x0=k.rand(k.width()*0.55,k.width()+20), col=niceCol();
+    const o=k.add([k.rect(w,h),k.color(col),k.outline(3,k.rgb(40,40,80)),k.area(),k.pos(x0,-30),k.z(2),
+      {vx,vy,halt:false,w,passed:false,col}, "obstacle","falling"]);
+    o.onUpdate(()=>{ if(!running)return; if(!o.halt){ o.pos.x-=o.vx*k.dt(); o.pos.y+=o.vy*k.dt(); } passCheck(o); if(o.pos.y>k.height()+10)o.destroy(); });
+    return o;
+  }
+
+  // input (and expose)
+  const COYOTE=0.08;
+  jump=function(){
+    if(!running) return;
+    const grounded=player.isGrounded();
+    if(grounded || (k.time()-lastGrounded)<=COYOTE){
+      player.jump(JUMP_V);
+      k.play("jump");
+      k.shake(.08);
+      puff(k.vec2(player.pos.x+6, player.pos.y));
+    }
+  }
+
+  // >>> ACTUAL CLONE (sprite)
+  spawnClone=function(){
+    if(!running) return;
+    const now=k.time();
+    const cd=(lastCloneAt<0)?0:CLONE_COOLDOWN-(now-lastCloneAt);
+    if(cd>0){ hudCd.text="Clone cooldown: "+cd.toFixed(1)+"s"; return; }
+    lastCloneAt=now; hudCd.text="";
+    clonesUsed++; hudClones.text="Clones: "+clonesUsed; k.play("clone");
+
+    // pick current state to match player
+    const currentState = player.isGrounded() ? "run" : "jump";
+    const ghost = k.add([
+      k.sprite("samurai_"+currentState),
+      k.pos(player.pos.x, player.pos.y),
+      k.anchor("botleft"),
+      k.scale(0.6),
+      k.opacity(0.75),
+      k.area(),                  // sprite-sized collider
+      k.z(4),
+      "clone",
+      { born: k.time(), state: currentState }
+    ]);
+    ghost.play(currentState);
+
+    // subtle pulse + slow fade
+    ghost.onUpdate(()=>{
+      const t = k.time()-ghost.born;
+      const s = 1 + Math.sin(t*10)*0.05;
+      ghost.scale = k.vec2(0.6*s, 0.6*s);
+      ghost.opacity = 0.75 - (t/CLONE_LIFE)*0.35;
+    });
+
+    // interaction: delete obstacle and clone
+    const boom = ()=>{ if(!running) return; flash([255,240,180],0.40,0.12); k.shake(0.35); k.play("hit"); if(ghost.exists()) ghost.destroy(); };
+    ghost.onCollide("obstacle",(o)=>{ o.destroy(); boom(); });
+
+    // timeout
+    k.wait(CLONE_LIFE, ()=>{ if(ghost.exists()) ghost.destroy(); });
+  }
+  // <<< END clone
+
+  k.onKeyPress("space",jump);
+  k.onKeyPress("up",jump);
+  k.onMousePress(()=>{ if(running) jump(); });
+  k.onKeyPress("c",spawnClone);
+  k.onMousePress(()=>{ const m=k.mousePos(); if(m.x>k.width()*0.7 && m.y<k.height()*0.4) spawnClone(); });
+  k.onKeyPress("r",()=>{ if(!running) k.go("game"); });
+
+  // patterns
+  function spawnPattern(){
+    const roll=Math.random();
+    if(danger<3){ if(roll<0.75) spawnGroundBlock(speed); else spawnCeilingBlock(speed); }
+    else if(danger<6){ if(roll<0.50) spawnGroundBlock(speed); else if(roll<0.78) spawnCeilingBlock(speed); else spawnMovingBlock(speed); }
+    else{ if(roll<0.40) spawnGroundBlock(speed); else if(roll<0.65) spawnCeilingBlock(speed); else if(roll<0.85) spawnMovingBlock(speed); else spawnFallingBlock(speed); }
+  }
+
+  // collisions
+  player.onCollide("obstacle", gameOver);
+
+  // loop
+  k.onUpdate(()=>{
+    if(!running) return;
+    const dt=Math.min(k.dt(),0.05);
+
+    // Follow + always run on ground (visual only)
+    samurai.pos = player.pos;
+    const next = player.isGrounded() ? "run" : "jump";
+    if(next!==samurai.state){ samurai.state=next; samurai.use(k.sprite("samurai_"+next)); samurai.play(next); }
+
+    if(player.isGrounded()) lastGrounded=k.time();
+
+    danger += dt*0.6;
+    speed  = Math.min(SPEED0 + danger*28, SPEED_MAX);
+
+    if(spawnGrace>0){ spawnGrace -= dt; }
+    else{
+      spawnTimer -= dt;
+      if(spawnTimer<=0){
+        spawnPattern();
+        const gapMin=Math.max(260, GAP_MIN0 - danger*20);
+        const gapMax=Math.max(380, GAP_MAX0 - danger*24);
+        const gapPx = k.rand(gapMin, gapMax);
+        spawnTimer  = gapPx / Math.max(speed,1);
+      }
+    }
+
+    score += dt*SCORE_PER_SEC;
+    setScore();
+  });
+
+  function finalPenalty(base,clones){
+    if(clones<=CLONE_SOFT_CAP) return Math.floor(base*CLONE_PENALTY*clones);
+    const extra=clones-CLONE_SOFT_CAP;
+    const first=Math.floor(base*CLONE_PENALTY*CLONE_SOFT_CAP);
+    const second=Math.floor(base*(CLONE_PENALTY*2)*extra);
+    return first+second;
+  }
+
+  function gameOver(){
+    if(!running) return; running=false;
+    k.get("obstacle").forEach(o=>{o.halt=true; if(o.v!==undefined)o.v=0;});
+
+    const base=Math.floor(score);
+    const penalty=finalPenalty(base,clonesUsed);
+    const finalScore=Math.max(0, base-penalty);
+
+    let hi=parseInt(localStorage.getItem(HS_KEY)||"0",10);
+    hi=Math.max(hi, finalScore);
+    localStorage.setItem(HS_KEY, String(hi));
+
+    const w=k.width(), h=k.height();
+    k.add([k.rect(w,h), k.pos(0,0), k.color(0,0,0), k.opacity(.55), k.z(100)]);
+    k.add([k.text("GAME OVER",{size:28}), k.pos(w/2,h/2-56), k.anchor("center"), k.z(101)]);
+    k.add([k.text("Distance: "+base,{size:16}), k.pos(w/2,h/2-16), k.anchor("center"), k.z(101)]);
+    k.add([k.text("Clones Used: "+clonesUsed,{size:16}), k.pos(w/2,h/2+6), k.anchor("center"), k.z(101)]);
+    k.add([k.text("Penalty: -"+penalty,{size:16}), k.pos(w/2,h/2+28), k.anchor("center"), k.z(101)]);
+    k.add([k.text("Final Score: "+finalScore,{size:18}), k.pos(w/2,h/2+50), k.anchor("center"), k.z(101)]);
+    k.add([k.text("High Score: "+hi,{size:12}), k.pos(w/2,h/2+72), k.anchor("center"), k.z(101)]);
+    k.add([k.text("Press R or tap to restart",{size:12}), k.pos(w/2,h/2+94), k.anchor("center"), k.z(101)]);
+    k.play("gameover");
+    const restart=()=>k.go("game");
+    k.onKeyPress("r",restart); k.onMousePress(restart);
+  }
+});
+
+/* ---------------- START ---------------- */
+k.go("menu");
+
+/* --- FIT TO SCREEN --- */
+function fitToScreen(){
+  const baseW=480, baseH=270, iw=window.innerWidth, ih=window.innerHeight;
+  let scale=Math.floor(Math.min(iw/baseW, ih/baseH));
+  if(scale<1) scale=Math.min(iw/baseW, ih/baseH);
+  k.setScale(scale);
+  const c=k.canvas;
+  c.style.position="absolute";
+  c.style.left=`${Math.max(0,(window.innerWidth - c.width)/2)}px`;
+  c.style.top =`${Math.max(0,(window.innerHeight - c.height)/2)}px`;
+  c.style.background="#0b1020";
+  window.dispatchEvent(new CustomEvent("resized"));
+}
+window.addEventListener("resize", fitToScreen);
+
+/* --- AUDIO UNLOCK --- */
+let audioUnlocked=false;
+function unlockAudio(){
+  if(audioUnlocked) return; audioUnlocked=true;
+  const ctx=k._audio?.ctx; if(ctx && ctx.state!=="running") ctx.resume();
+  const osc=ctx.createOscillator(); osc.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime+.01);
+}
+window.addEventListener("pointerdown", unlockAudio, {once:true});
+window.addEventListener("keydown", unlockAudio, {once:true});
+
+/* --- TOUCH BUTTONS --- */
+let touchButtons=[];
+function drawTouchButtons(){
+  touchButtons.forEach(b=>b.destroy()); touchButtons=[];
+  const w=k.width(), h=k.height();
+  const r=44, y=h-GROUND_H-r-12;
+  touchButtons.push(k.add([k.circle(r),k.pos(24,y),k.color(80,180,255,.18),k.z(99),{tag:"jumpBtn",x:24,y,r}]));
+  touchButtons.push(k.add([k.text("JUMP",{size:16}),k.pos(24,y),k.anchor("center"),k.color(200,240,255),k.z(100)]));
+  touchButtons.push(k.add([k.circle(r),k.pos(w-24,y),k.color(255,160,220,.18),k.z(99),{tag:"cloneBtn",x:w-24,y,r}]));
+  touchButtons.push(k.add([k.text("CLONE",{size:16}),k.pos(w-24,y),k.anchor("center"),k.color(255,200,240),k.z(100)]));
+}
+
+/* --- UI REPOSITION --- */
+function repositionUI(){ drawTouchButtons(); }
+window.addEventListener("resized", repositionUI);
+
+/* --- PATCH INPUT FOR TOUCH BUTTONS --- */
+function patchTouchInput(jumpFn, cloneFn){
+  k.onMousePress((m)=>{
+    for(const b of touchButtons){
+      if(b.tag==="jumpBtn"||b.tag==="cloneBtn"){
+        const dx=m.x-b.x, dy=m.y-b.y;
+        if(dx*dx+dy*dy<=b.r*b.r){ if(b.tag==="jumpBtn") jumpFn(); else cloneFn(); return; }
+      }
+    }
+    jumpFn();
+  });
+}
+
+/* --- PATCH SCENES --- */
+const origMenu = k._scenes["menu"];
+k.scene("menu", ()=>{ origMenu.fn(); drawTouchButtons(); });
+const origGame = k._scenes["game"];
+k.scene("game", ()=>{ origGame.fn(); drawTouchButtons(); patchTouchInput(jump, spawnClone); });
+
+/* --- START --- */
+fitToScreen();
+k.go("menu");
+</script>
+</body>
+</html>
